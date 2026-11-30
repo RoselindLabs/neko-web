@@ -3,22 +3,22 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from time import monotonic_ns
 import asyncio
-import re
 
 from httpx import TimeoutException
 
 if __package__:
+    from .dual_evidence import usable_excerpt
     from .providers import ProviderError
     from .public_http import validate_url
     from .retrieval import MAX_BATCH_RESULTS
 else:
+    from dual_evidence import usable_excerpt
     from providers import ProviderError
     from public_http import validate_url
     from retrieval import MAX_BATCH_RESULTS
 
 
 _BACKENDS = ('linkup_fast', 'exa')
-_URL = re.compile(r'https?://\S+', re.IGNORECASE)
 
 
 @dataclass
@@ -36,8 +36,7 @@ def _empty(status: str) -> ProviderOutcome:
 def _has_excerpt(outcome: ProviderOutcome) -> bool:
     # A candidate answer or a list of bare links alone cannot cut short the other provider.
     return outcome.status in ('ok', 'partial') and any(
-        isinstance(s, dict) and isinstance(s.get('snippet'), str) and _URL.sub('', s['snippet']).strip()
-        and not validate_url(s.get('url'))
+        isinstance(s, dict) and usable_excerpt(s.get('snippet')) and not validate_url(s.get('url'))
         for s in outcome.sources
     )
 

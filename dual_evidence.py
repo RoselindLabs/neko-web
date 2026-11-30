@@ -10,12 +10,19 @@ else:
 
 PROVIDERS = {'linkup_fast': 'Linkup', 'exa': 'Exa'}
 _RETURNED = {'ok', 'partial'}
-_URL = re.compile(r'https?://\S+', re.IGNORECASE)
+_URL = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
+_LIST_NUMBER = re.compile(r'^\s*(?:>\s*)*(?:[0-9]+[.)]|\([0-9]+\))\s+')
 
 
-def usable_excerpt(text):
-    """A bare link is useful metadata, not an excerpt supporting a claim."""
-    return bool(_URL.sub('', text).strip())
+def usable_excerpt(text: object) -> bool:
+    """Link punctuation and list markers alone do not supply an excerpt."""
+    if not isinstance(text, str):
+        return False
+    for line in text.splitlines():
+        content = _URL.sub('', _LIST_NUMBER.sub('', line))
+        if any(char.isalnum() for char in content):
+            return True
+    return False
 
 
 def merge_dual(query, outcomes, limit, *, cross_check=False):
@@ -34,15 +41,24 @@ def merge_dual(query, outcomes, limit, *, cross_check=False):
                 records = pages.setdefault(canonical_source(source['url']), {})
                 counts['duplicates'] += bool(records)
                 records[provider] = source
-    chosen = list(pages.values())[:limit]
+
+    support = {url: {p for p, source in records.items() if usable_excerpt(source['snippet'])}
+               for url, records in pages.items()}
+    ranked = sorted(pages, key=lambda url: not support[url])
+    selected = ranked[:limit]
+    if selected:
+        # Prefer an excerpt from the missing channel to another from the same one.
+        # Ties keep interleaved rank, including when just one channel fits.
+        covered = set().union(*(support[url] for url in selected[:-1]))
+        selected[-1] = max(ranked[len(selected) - 1:], key=lambda url: len(covered | support[url]))
+    chosen = [pages[url] for url in selected]
     counts['omitted'] += len(pages) - len(chosen)
     # Prefer the Linkup title/URL for the shared heading when present; the full
     # snapshot retains each channel's returned metadata and excerpt separately.
     sources = [next(records[p] for p in PROVIDERS if p in records) | {'by_provider': records}
                for records in chosen]
-    evidence = [p for p in PROVIDERS if any(p in r and usable_excerpt(r[p]['snippet']) for r in chosen)]
-    unselected = [p for p in PROVIDERS if p not in evidence and statuses[p] in _RETURNED
-                  and any(usable_excerpt(s['snippet']) for s in outcomes[p].sources)]
+    evidence = [p for p in PROVIDERS if any(p in support[url] for url in selected)]
+    unselected = [p for p in PROVIDERS if p not in evidence and any(p in channels for channels in support.values())]
     incomplete = cross_check and len(evidence) != len(PROVIDERS)
     failures = [s for s in statuses.values() if s not in _RETURNED | {'no_results', 'grace_elapsed'}]
     if len(failures) == len(PROVIDERS):

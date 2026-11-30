@@ -90,3 +90,31 @@ class DualWorkflowTests(IsolatedAsyncioTestCase):
         self.assertIn('Released on October 2.', r['content'])
         self.assertNotIn('供应商生成（候选答案', r['content'])
         self.assertTrue(linkup_closed.is_set())
+
+    async def test_exa_payment_and_rate_errors_keep_linkup_evidence(self):
+        requests = Counter()
+
+        def serve(req):
+            data = json.loads(req.content)
+            host = req.url.host
+            if host == 'api.exa.ai':
+                question = data['query']
+                requests[host, question] += 1
+                return httpx.Response({'billing': 402, 'rate': 429}[question], text='private upstream body')
+            self.assertEqual(host, 'api.linkup.so')
+            question = data['q']
+            requests[host, question] += 1
+            return httpx.Response(200, json={'answer': '', 'sources': [{
+                'name': 'Source', 'url': f'https://example.org/{question}', 'snippet': f'Evidence for {question}',
+            }]})
+
+        with patch.object(self.p, '_build_client_options', return_value={'transport': httpx.MockTransport(serve)}):
+            result = await self.p.handle_search_tool(['billing', 'rate'], **self.ctx)
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(requests, {(host, q): 1 for host in ('api.exa.ai', 'api.linkup.so') for q in ('billing', 'rate')})
+        first, second = result['content'].split('Q2 查询：', maxsplit=1)
+        self.assertIn('Exa：HTTP 402', first)
+        self.assertIn('Evidence for billing', first)
+        self.assertIn('Exa：HTTP 429', second)
+        self.assertIn('Evidence for rate', second)
+        self.assertNotIn('private upstream body', result['content'])

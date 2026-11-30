@@ -6,6 +6,8 @@ from datetime import date
 from time import monotonic_ns
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+import httpx
+
 try:
     from .public_http import validate_url
     from .providers import ProviderError, extract_firecrawl, extract_firecrawl_document, extract_jina_document, search_exa_results, search_jina_results, search_linkup_results
@@ -57,11 +59,19 @@ def search_filters(sites=None, published_after='', published_before=''):
     return filters
 
 
-def canonical_source(url):
+def canonical_source(url: str) -> str:
+    """Return the deduplication key for an already validated source URL."""
     parsed = urlparse(url)
+    authority = parsed.netloc.lower()
+    if (parsed.scheme, parsed.port) in {('http', 80), ('https', 443)}:
+        authority = authority.rsplit(':', 1)[0]
+    if not authority.isascii() and not authority.startswith('['):
+        # Match the IDNA spelling used by the client that validated this URL.
+        _, separator, port = authority.partition(':')
+        authority = httpx.URL(url).raw_host.decode('ascii') + separator + port
     query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
              if not k.lower().startswith('utm_') and k.lower() not in {'fbclid', 'gclid', 'msclkid'}]
-    return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path or '/',
+    return urlunparse((parsed.scheme.lower(), authority, parsed.path or '/',
                        parsed.params, urlencode(query), ''))
 
 
@@ -104,6 +114,8 @@ def error_status(exc):
         'no_content': '原文没有可提取内容，不代表搜索没有结果。',
         'auth_error': '密钥或权限错误，请检查配置；不要重复搜索。',
         'quota_or_rate_limit': '额度不足或限流，请检查供应商额度或稍后重试。',
+        'payment_required': 'HTTP 402：请检查 Exa 计费或额度。',
+        'rate_limited': 'HTTP 429：Exa 限流，本次未重试。',
         'invalid_request': '供应商拒绝参数，请检查查询和筛选条件。',
         'invalid_response': '响应内容或结构无效，不是没有搜索结果。',
         'response_too_large': '响应超过安全上限，未接收完整内容。',

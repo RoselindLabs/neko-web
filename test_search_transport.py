@@ -126,7 +126,7 @@ class SearchTransportTests(IsolatedAsyncioTestCase):
         calls = []
         def reply(request):
             self.assertEqual(str(request.url), plugin.ANYSEARCH_ENDPOINT)
-            self.assertEqual(request.headers['X-Anysearch-Client'], 'neko-web/1.14.0')
+            self.assertEqual(request.headers['X-Anysearch-Client'], 'neko-web/1.14.1')
             calls.append(json.loads(request.content)['params']['arguments'])
             return httpx.Response(200, json={'result': {'content': [{'type': 'text', 'text': raw}]}})
         client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
@@ -153,7 +153,7 @@ class SearchTransportTests(IsolatedAsyncioTestCase):
             result = await self.p.handle_search_tool(['good', 'bad', 'rate'], _host_context=host_context())
         self.assertCountEqual(calls, ['good', 'bad', 'rate'])
         self.assertEqual(result['status'], 'partial')
-        for item in ('evidence', 'invalid_response', 'quota_or_rate_limit'):
+        for item in ('evidence', 'invalid_response', 'rate_limited'):
             self.assertIn(item, result['content'])
         self.assertNotIn('never expose', result['content'])
 

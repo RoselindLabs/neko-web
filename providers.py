@@ -34,7 +34,7 @@ class ProviderError(ValueError):
         self.code = code
 
 
-async def post_json(client, endpoint, headers, body, *, exa_timing=None):
+async def post_json(client, endpoint, headers, body, *, exa_timing=None, error_codes=None):
     try:
         async with client.stream('POST', endpoint, headers=headers, json=body,
                                  follow_redirects=False) as response:
@@ -43,7 +43,8 @@ async def post_json(client, endpoint, headers, body, *, exa_timing=None):
                 if re.fullmatch(r'[0-9]{1,8}(?:\.[0-9]{1,9})?', queue):
                     exa_timing['exa_queue_ms'] = int(queue.partition('.')[0])
             if response.status_code != 200:
-                raise ProviderError(f'HTTP {response.status_code}')
+                code = error_codes.get(response.status_code) if error_codes else None
+                raise ProviderError(f'HTTP {response.status_code}', code)
             raw = bytearray()
             async for chunk in response.aiter_bytes():
                 raw.extend(chunk)
@@ -69,7 +70,8 @@ async def search_exa_results(client, key, query, count, filters=None, *, timing=
     body = {'query': query, 'type': 'auto', 'numResults': count,
             'contents': {'highlights': {'maxCharacters': 1000}}}
     body.update(filters or {})
-    data = await post_json(client, 'https://api.exa.ai/search', {'x-api-key': key}, body, exa_timing=timing)
+    data = await post_json(client, 'https://api.exa.ai/search', {'x-api-key': key}, body, exa_timing=timing,
+                           error_codes={402: 'payment_required', 429: 'rate_limited'})
     search_ms = data.get('searchTime')
     if timing is not None and type(search_ms) in (int, float) and 0 <= search_ms < 100_000_000:
         timing['exa_search_ms'] = int(search_ms)

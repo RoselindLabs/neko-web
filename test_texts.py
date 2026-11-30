@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from texts import MAX_CAPTURE_CHARS, TextRegistry, capture_document, text_result
+from texts import MAX_CAPTURE_CHARS, SEARCH_SNAPSHOT, TextRegistry, capture_document, text_result
 from page import read_public_page
 from providers import extract_firecrawl_document
 from retrieval import retrieve
@@ -70,6 +70,15 @@ class RegistryTests(TestCase):
         self.assertIsNone(store.get('a', first))
         self.assertLessEqual(store.bytes_used, 1000)
 
+    def test_candidate_ranges_are_preserved_and_charge_the_same_byte_budget(self):
+        doc = capture_document('', '快照', '候选😀', SEARCH_SNAPSHOT, candidate_ranges=((0, 3),))
+        text_bytes = len(('a' + doc.title + doc.text + doc.provider).encode('utf-8'))
+        self.assertFalse(TextRegistry(max_bytes=text_bytes).create('a', doc))
+        store = TextRegistry(max_bytes=text_bytes + 8)
+        token = store.create('a', doc)
+        self.assertEqual(store.bytes_used, text_bytes + 8)
+        self.assertEqual(store.get('a', token).candidate_ranges, ((0, 3),))
+
     def test_capture_limit_distinct_from_display_limit(self):
         doc = self.doc('字' * (MAX_CAPTURE_CHARS + 20))
         self.assertEqual(len(doc.text), MAX_CAPTURE_CHARS)
@@ -92,6 +101,17 @@ class RegistryTests(TestCase):
         self.assertNotIn('aaaaa', missing['content'])
         self.assertIsNone(missing['next_offset'])
         self.assertEqual(text_result(doc, 'id', offset=6000, keyword='中文')['status'], 'not_found')
+
+    def test_keyword_as_long_as_limit_is_visible_at_first_match_from_offset(self):
+        keyword = '迁移😀abc' * 16 + '[x].'
+        doc = self.doc('甲' * 200 + keyword + '乙' * 200 + keyword + '丙' * 200)
+        for offset, expected in [(0, 200), (201, 500)]:
+            with self.subTest(offset=offset):
+                result = text_result(doc, 'id', offset=offset, keyword=keyword, limit=100)
+                self.assertEqual(result['match_offset'], expected)
+                self.assertEqual((result['start'], result['end'], result['next_offset']),
+                                 (expected, expected + 100, expected + 100))
+                self.assertIn('\n\n' + keyword + '\n\n', result['content'])
 
     def test_source_metadata_does_not_swallow_search_body_budget(self):
         doc = capture_document('https://example.com/' + 'x' * 10000, 't' * 300, '正文' * 3000, 'firecrawl')

@@ -39,7 +39,7 @@ class DualSchedulerTests(IsolatedAsyncioTestCase):
                 started = {b: asyncio.Event() for b in BACKENDS}
                 drained = []
                 samples = []
-                evidence = hit(status='partial')
+                evidence = hit('[The release shipped on Wednesday](https://example.org/article)', status='partial')
 
                 async def search(backend, query, limit, timing):
                     timing['private'] = query
@@ -68,9 +68,11 @@ class DualSchedulerTests(IsolatedAsyncioTestCase):
                 self.assertEqual([s['exa_search_ms'] for s in samples if 'exa_search_ms' in s], [7])
 
     async def test_no_evidence_or_error_cannot_shorten_a_pending_peer(self):
+        url = 'https://example.org/article'
         first = {
             'empty': ProviderOutcome([], {}, 'unsupported answer', 'ok'),
-            'no snippet': hit('  '), 'link only': hit('https://example.org/article'),
+            'no snippet': hit('  '), 'link only': hit(url), 'angle link': hit(f'<{url}>'),
+            'link list': hit(f'- <{url}>\n* {url}'), 'numbered links': hit(f'1. <{url}>\n2) [{url}]({url})'),
             'invalid URL': hit(url='http://127.0.0.1/'),
             'key': ProviderError('fixture', 'config_error'), 'bug': RuntimeError('private diagnostic'),
             'http': ReadTimeout('private timeout detail'),
@@ -96,7 +98,7 @@ class DualSchedulerTests(IsolatedAsyncioTestCase):
         rows = await asyncio.wait_for(collect_dual(list(first), 5, search, asyncio.Semaphore(2 * len(first)),
                                                   10, grace=0, observe=observed), 2)
         self.assertEqual([r['linkup_fast'].status for r in rows],
-                         ['no_results', 'ok', 'ok', 'ok', 'config_error', 'internal_error', 'timeout'])
+                         ['no_results', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'config_error', 'internal_error', 'timeout'])
         self.assertEqual([r['exa'].sources[0]['snippet'] for r in rows], list(first))
         self.assertEqual(rows[0]['linkup_fast'].answer, '')
         self.assertNotIn('private', repr(rows))

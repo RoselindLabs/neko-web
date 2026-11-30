@@ -63,6 +63,30 @@ class DualEvidenceTests(TestCase):
         for original in (alias, '公告的另一标题', 'Linkup 摘录：' + left, 'Exa 摘录：' + right):
             self.assertIn(original, snapshot)
 
+    def test_default_ports_and_idna_merge_aliases_but_keep_urls_and_query_values(self):
+        for original, alias, other_port in [
+            ('http://example.org:80', 'http://example.org', 443),
+            ('https://bücher.example', 'https://xn--bcher-kva.example', 80),
+            ('https://bücher.example:443', 'https://xn--bcher-kva.example', 80),
+        ]:
+            with self.subTest(original=original):
+                left_url = f'{original}/release?version=1'
+                right_url = f'{alias}/release?version=1#dates'
+                different_query = f'{alias}/release?version=2'
+                different_port = f'{alias}:{other_port}/release?version=1'
+                left = (left_url, '甲公告', '周三生效')
+                right = (right_url, '乙公告', '周五生效')
+                other = [(different_query, '另一版本', '另有安排'), (different_port, '另一端口', '不同服务')]
+
+                normalized = outcome(left, right, *other)
+                self.assertEqual(normalized.stats['duplicates'], 1)
+                self.assertCountEqual([s['url'] for s in normalized.sources], [left_url, different_query, different_port])
+                row, _ = merge(outcome(left), outcome(right, *other), 3, cross_check=True)
+                self.assertEqual(row[2]['duplicates'], 1)
+                self.assertEqual([s['url'] for s in row[1]], [left_url, different_query, different_port])
+                self.assertEqual([(s['url'], s['snippet']) for s in row[1][0]['by_provider'].values()],
+                                 [(left_url, '周三生效'), (right_url, '周五生效')])
+
     def test_fair_page_budget_and_late_canonical_match_enriches_a_selected_page(self):
         lp = [page(f'l{i}', f'Linkup 内容{i}') for i in range(3)]
         ex = [page(f'e{i}', f'Exa 内容{i}') for i in range(4)] + [page('l0#section', 'Exa 补充')]
@@ -110,6 +134,49 @@ class DualEvidenceTests(TestCase):
                 self.assertEqual(response_status(text), 'partial')
                 for fact in ('交叉核对资料不足', '仅 Linkup 提供入选摘录', omission, '> 保留候选'):
                     self.assertIn(fact, text)
+
+    def test_page_cap_keeps_a_real_excerpt_from_each_channel(self):
+        left = outcome(page('l', '甲证据'), answer='候选')
+        right = outcome(page('title-only', ''), page('e', '乙证据'))
+        row, answer = merge(left, right, 2, cross_check=True)
+        self.assertEqual([s['url'] for s in row[1]], [page('l', '')[0], page('e', '')[0]])
+        self.assertEqual(row[2]['omitted'], 1)
+        self.assertEqual(row[2]['dual']['evidence'], ['linkup_fast', 'exa'])
+        self.assertFalse(row[2]['dual']['unselected'])
+        self.assertFalse(row[2]['dual']['incomplete'])
+        self.assertEqual(answer, '候选')
+
+    def test_one_page_cap_keeps_usable_hits_and_breaks_ties_by_interleaved_rank(self):
+        left, right = outcome(page('l', '甲证据')), outcome(page('e', '乙证据'))
+        left_title, right_title = outcome(page('l', '')), outcome(page('e', ''))
+        for first, second, expected, evidence in [
+            (left, right, 'l', ['linkup_fast']),
+            (left_title, right, 'e', ['exa']),
+            (left, right_title, 'l', ['linkup_fast']),
+            (left_title, right_title, 'l', []),
+            (outcome(page('l', '甲证据'), page('shared', '甲共享')),
+             outcome(page('e', '乙证据'), page('shared', '乙共享')), 'shared', ['linkup_fast', 'exa']),
+        ]:
+            with self.subTest(expected=expected, evidence=evidence):
+                row, _ = merge(first, second, 1, cross_check=True)
+                self.assertEqual([s['url'] for s in row[1]], [page(expected, '')[0]])
+                self.assertEqual(row[2]['dual']['evidence'], evidence)
+
+    def test_link_only_markup_cannot_substantiate_a_candidate_but_meaningful_labels_can(self):
+        url = 'https://example.org/reference'
+        right = outcome(page('shared', '乙证据'))
+        for text in ('', ' \n ', url, f'<{url}>', f'- <{url}>\n* {url}',
+                     f'1. <{url}>\n2) [{url}]({url})'):
+            with self.subTest(text=text):
+                row, answer = merge(outcome(page('shared', text), answer='候选'), right, 1, cross_check=True)
+                self.assertEqual(row[2]['dual']['evidence'], ['exa'])
+                self.assertTrue(row[2]['dual']['incomplete'])
+                self.assertEqual(answer, '')
+        labelled = f'1. [公告确认周三生效]({url})'
+        row, answer = merge(outcome(page('shared', labelled), answer='候选'), right, 1, cross_check=True)
+        self.assertEqual(row[2]['dual']['evidence'], ['linkup_fast', 'exa'])
+        self.assertFalse(row[2]['dual']['incomplete'])
+        self.assertEqual(answer, '候选')
 
     def test_lower_ranked_real_excerpt_beats_an_empty_preview_hit(self):
         left = outcome(page('l', '甲证据'), answer='候选')

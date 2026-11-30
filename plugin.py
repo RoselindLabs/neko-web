@@ -37,7 +37,7 @@ from .weather import WeatherError, WeatherService
 
 
 ANYSEARCH_ENDPOINT = "https://api.anysearch.com/mcp"
-CLIENT_HEADER = "neko-web/1.14.0"
+CLIENT_HEADER = "neko-web/1.14.1"
 VERTICAL_DOMAINS = {
     "academic",
     "agriculture",
@@ -256,7 +256,9 @@ class NekoWebPlugin(MaiBotPlugin):
                 async with self._public_slots:
                     return await read_data(config, self._build_client_options(config), arguments['url'])
         except ProviderError as exc:
-            return {'success': False, 'status': exc.code, 'cost_known': False}
+            # Keep the signed background API's existing status vocabulary.
+            status = 'quota_or_rate_limit' if exc.code in {'payment_required', 'rate_limited'} else exc.code
+            return {'success': False, 'status': status, 'cost_known': False}
         except TimeoutError:
             raise
         except Exception:

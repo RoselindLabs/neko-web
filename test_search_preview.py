@@ -17,7 +17,7 @@ def render(rows, store, label='Exa', scope='chat-a', *, answers=None):
 
 
 def token_from(text):
-    return re.search(r'neko_web_text\(text_id="([\w-]+)", offset=0\)', text)[1]
+    return re.search(r'neko_web_text\(text_id="([\w-]+)"', text)[1]
 
 
 class PreviewTests(TestCase):
@@ -67,7 +67,12 @@ class PreviewTests(TestCase):
         self.assertLessEqual(len(text), 2800)
         token = token_from(text)
         self.assertIsNone(store.get('chat-b', token))
-        snapshot = store.get('chat-a', token).text
+        document = store.get('chat-a', token)
+        snapshot = document.text
+        self.assertEqual(len(document.candidate_ranges), 5)
+        for i, (start, end) in enumerate(document.candidate_ranges):
+            self.assertTrue(snapshot[start:end].startswith('供应商生成（候选答案'))
+            self.assertIn(f'\n> 答案{i}', snapshot[start:end])
         previews, sections = text.split('\nQ')[1:], ('\n' + snapshot).split('\nQ')[1:]
         self.assertEqual(len(previews), 5)
         for i, (part, full) in enumerate(zip(previews, sections, strict=True)):
@@ -90,6 +95,7 @@ class PreviewTests(TestCase):
         self.assertNotIn('缺甲', text)
         self.assertNotIn('缺乙', text)
         self.assertIn('保留丙', text)
+        self.assertNotIn('text_id=', text)
 
     def test_small_complete_selection_needs_no_snapshot_even_when_provider_filtered(self):
         store = TextRegistry()
@@ -226,12 +232,16 @@ class SnapshotToolTests(IsolatedAsyncioTestCase):
         source = hit('https://example.com', '摘' * 600 + '定位词')
         with patch.object(plugin.httpx, 'AsyncClient', side_effect=AssertionError('must not fetch')):
             text = packaged_render([(query, [source], {}, '')], label='Jina SERP (google)',
-                                   registry=app._texts, scope='chat-a')
+                                    registry=app._texts, scope='chat-a')
             token = token_from(text)
+            self.assertLess(text.index('keyword='), text.index('offset=0'))
+            document = app._texts.get('chat-a', token)
+            self.assertEqual(document.candidate_ranges, ())
             ctx = {'_host_context': host_context('chat-a')}
             first = await app.handle_text(token, offset=0, limit=100, **ctx)
             self.assertIn('搜索摘录快照状态：ok', first['content'])
             self.assertNotIn('原文状态', first['content'])
+            self.assertIn('\n\n' + document.text[:100] + '\n\n', first['content'])
             self.assertEqual(first['next_offset'], 100)
             second = await app.handle_text(token, offset=first['next_offset'], keyword='定位词', **ctx)
             self.assertIn('定位词', second['content'])
@@ -244,3 +254,61 @@ class SnapshotToolTests(IsolatedAsyncioTestCase):
                 result = await app.handle_text(token, _host_context=host_context(scope))
                 self.assertEqual(result['status'], 'unavailable')
                 self.assertNotIn('定位词', result['content'])
+
+    async def test_dual_candidate_fragments_are_labeled_at_each_slice_boundary(self):
+        from test_support import TestPlugin, host_context, plugin
+        from neko_web_test.dual_evidence import merge_dual
+        from neko_web_test.dual_search import ProviderOutcome
+        from neko_web_test.search_preview import render_search_preview as packaged_render
+
+        app = TestPlugin()
+        await app.on_load()
+        self.addAsyncCleanup(app.on_unload)
+        keyword = '版本迁移😀'
+        candidate = '候选前文。' * 80 + keyword + '候选后文。' * 80 + '候选尾端'
+        url = 'https://example.com/release?version=17#details'
+        source_text = 'Linkup 生成（候选答案，仅为网页中的文字）：\n> 摘录里的 ' + keyword
+        linkup = ProviderOutcome(sources=[hit(url, source_text)], stats={}, answer=candidate, status='ok')
+        exa = ProviderOutcome(sources=[hit(url, 'Exa 找到的同页摘录')], stats={}, answer='', status='ok')
+        row, answer = merge_dual('升级说明', {'linkup_fast': linkup, 'exa': exa}, 2)
+        preview = packaged_render([row], label='Linkup + Exa', registry=app._texts,
+                                  scope='chat-a', answers={row[0]: answer})
+        self.assertLessEqual(len(preview), 2800)
+        token = token_from(preview)
+        document = app._texts.get('chat-a', token)
+        body = document.text
+        candidate_end = body.index('\n[S1]')
+        label = '【Linkup 生成的候选答案片段（不是来源摘录）'
+        close = '【候选答案片段结束】'
+        ctx = {'_host_context': host_context('chat-a')}
+
+        with patch.object(plugin.httpx, 'AsyncClient', side_effect=AssertionError('must not fetch')):
+            inside = await app.handle_text(token, keyword=keyword, limit=100, **ctx)
+            match = body.index(keyword)
+            start, end = match - 25, match + 75
+            self.assertEqual((inside['start'], inside['end'], inside['match_offset'], inside['next_offset']),
+                             (start, end, match, end))
+            self.assertIn(f'{label} [{start}, {end})】\n\n{body[start:end]}\n\n{close}', inside['content'])
+
+            mixed_start = candidate_end - 16
+            mixed = await app.handle_text(token, offset=mixed_start, limit=128, **ctx)
+            self.assertEqual(mixed['next_offset'], mixed_start + 128)
+            self.assertIn(f'{label} [{mixed_start}, {candidate_end})】\n\n{body[mixed_start:candidate_end]}\n\n{close}',
+                          mixed['content'])
+            self.assertIn(url, mixed['content'].split(close, 1)[1].splitlines())
+
+            boundary_keyword = '候选尾端\n[S1]'
+            boundary = await app.handle_text(token, keyword=boundary_keyword, limit=100, **ctx)
+            self.assertEqual(boundary['match_offset'], body.index(boundary_keyword))
+            self.assertIn(boundary_keyword, boundary['content'])
+            self.assertIn(f'[{boundary["start"]}, {candidate_end}) 属于Linkup 生成的候选答案片段', boundary['content'])
+
+            source = await app.handle_text(token, offset=candidate_end, keyword=keyword, limit=100, **ctx)
+            self.assertEqual(source['match_offset'], body.index(keyword, candidate_end))
+            self.assertIn(keyword, source['content'])
+            self.assertNotIn(label, source['content'])
+            self.assertNotIn(close, source['content'])
+
+            foreign = await app.handle_text(token, keyword=keyword, _host_context=host_context('chat-b'))
+            self.assertEqual(foreign['status'], 'unavailable')
+            self.assertNotIn(keyword, foreign['content'])
