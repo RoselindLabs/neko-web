@@ -25,10 +25,11 @@ def merge(left, right, limit=5, *, cross_check=False, query='问题'):
     return merge_dual(query, {'exa': right, 'linkup_fast': left}, limit, cross_check=cross_check)
 
 
-def render(pairs, registry=None):
+def render(pairs, registry=None, *, cross_check=False):
     rows = [r for r, _ in pairs]
     answers = {r[0]: a for r, a in pairs if a}
-    return render_search_preview(rows, label='Linkup + Exa', registry=registry, scope='owner', answers=answers)
+    return render_search_preview(rows, label='Linkup + Exa', registry=registry, scope='owner',
+                                 answers=answers, cross_check=cross_check)
 
 
 def full_text(preview, store):
@@ -46,7 +47,7 @@ class DualEvidenceTests(TestCase):
                             outcome((alias, '公告的另一标题', right)), 1, cross_check=True)
         self.assertEqual(len(row[1]), 1)
         store = TextRegistry()
-        preview = render([(row, answer)], store)
+        preview = render([(row, answer)], store, cross_check=True)
         snapshot = full_text(preview, store)
         for view in [preview, snapshot]:
             self.assertEqual(view.count('[S1]'), 1)
@@ -56,8 +57,9 @@ class DualEvidenceTests(TestCase):
             self.assertRegex(view, r'Exa 摘录：[^\n]*周五。')
             self.assertIn('不是独立信源', view)
             self.assertIn('如有矛盾', view)
-            self.assertIn('Linkup 生成', view)
-            self.assertIn('候选周三', view)
+        self.assertNotIn('候选周三', preview)
+        self.assertIn('Linkup 生成', snapshot)
+        self.assertIn('候选周三', snapshot)
         self.assertIn(url, preview.splitlines())
         self.assertNotIn(alias, preview)
         for original in (alias, '公告的另一标题', 'Linkup 摘录：' + left, 'Exa 摘录：' + right):
@@ -95,10 +97,12 @@ class DualEvidenceTests(TestCase):
         self.assertEqual((row[2]['duplicates'], row[2]['omitted']), (1, 2))
         store = TextRegistry()
         preview = render([(row, answer)], store)
-        for text in (preview, full_text(preview, store)):
+        snapshot = full_text(preview, store)
+        for text in (preview, snapshot):
             self.assertIn('Linkup 摘录：Linkup 内容0', text)
             self.assertIn('Exa 摘录：Exa 补充', text)
-            self.assertIn('> 候选', text)  # Neither discarded Exa pages nor shared URLs disqualify it.
+        self.assertNotIn('> 候选', preview)
+        self.assertIn('> 候选', snapshot)  # Neither discarded Exa pages nor shared URLs disqualify it.
 
     def test_grace_is_normal_early_completion_but_timeout_error_and_empty_are_distinct(self):
         right = outcome(page('e', '只有乙方材料'), answer='不能使用 Exa 生成内容')
@@ -106,11 +110,13 @@ class DualEvidenceTests(TestCase):
                                  ('timeout', 'partial'), ('quota_or_rate_limit', 'partial')]:
             for check in (False, True):
                 with self.subTest(status=status, cross_check=check):
-                    text = render([merge(outcome(status=status, answer='不能借用证据'), right, cross_check=check)])
+                    text = render([merge(outcome(status=status, answer='不能借用证据'), right, cross_check=check)],
+                                  cross_check=check)
                     self.assertEqual(response_status(text), 'partial' if check else ordinary)
                     self.assertIn('Linkup：' + status, text)
-                    self.assertIn('Exa：ok', text)
-                    self.assertIn('仅 Exa 提供入选摘录', text)
+                    self.assertIn('Exa：ok' if check else 'Exa：有摘录', text)
+                    if check:
+                        self.assertIn('仅 Exa 提供入选摘录', text)
                     self.assertIn('Exa 摘录：只有乙方材料', text)
                     self.assertNotIn('候选答案', text)
                     self.assertNotIn('已核验', text)
@@ -130,10 +136,13 @@ class DualEvidenceTests(TestCase):
                                     (outcome(page('one', 'https://example.org/')), 1, '仅链接'),
                                     (outcome(page('different', '配额外材料')), 1, '摘录未入选')]:
             with self.subTest(omission=omission):
-                text = render([merge(candidate, ex, limit, cross_check=True)])
+                store = TextRegistry()
+                text = render([merge(candidate, ex, limit, cross_check=True)], store, cross_check=True)
                 self.assertEqual(response_status(text), 'partial')
-                for fact in ('交叉核对资料不足', '仅 Linkup 提供入选摘录', omission, '> 保留候选'):
+                for fact in ('交叉核对资料不足', '仅 Linkup 提供入选摘录', omission):
                     self.assertIn(fact, text)
+                self.assertNotIn('> 保留候选', text)
+                self.assertIn('> 保留候选', full_text(text, store))
 
     def test_page_cap_keeps_a_real_excerpt_from_each_channel(self):
         left = outcome(page('l', '甲证据'), answer='候选')
@@ -182,7 +191,7 @@ class DualEvidenceTests(TestCase):
         left = outcome(page('l', '甲证据'), answer='候选')
         right = outcome(page('empty', ''), page('e', '乙证据'))
         store = TextRegistry()
-        preview = render([merge(left, right, 3, cross_check=True)], store)
+        preview = render([merge(left, right, 3, cross_check=True)], store, cross_check=True)
         self.assertIn('Linkup 摘录：甲证据', preview)
         self.assertIn('Exa 摘录：乙证据', preview)
         self.assertNotIn(page('empty', '')[0], preview)
@@ -214,19 +223,25 @@ class DualEvidenceTests(TestCase):
             self.assertTrue(row[1])  # Losing the answer must not discard the page.
             pairs.append((row, '不可展示'))  # Even if a caller passes an ineligible candidate.
         for pair in pairs[1:]:
-            text = render([pairs[0], pair])
-            self.assertEqual(text.count('候选答案'), 1)
-            self.assertNotIn('不可展示', text)
-            self.assertNotIn('仅本题可见', text.split('Q2 查询：')[1])
+            store = TextRegistry()
+            text = render([pairs[0], pair], store)
+            snapshot = full_text(text, store)
+            self.assertNotIn('仅本题可见', text)
+            self.assertEqual(snapshot.count('候选答案'), 1)
+            self.assertNotIn('不可展示', snapshot)
+            self.assertIn('仅本题可见', snapshot.split('Q2 查询：')[0])
+            self.assertNotIn('仅本题可见', snapshot.split('Q2 查询：')[1])
 
-    def test_cache_failure_only_hides_candidates_whose_own_support_was_not_retained(self):
+    def test_cache_failure_keeps_visible_evidence_without_candidates_or_token(self):
         pairs = [merge(outcome(page('a', '短证据'), answer='有据候选'), outcome(page('b', '乙' * 900)), query='有据'),
                  merge(outcome(page('c', '甲' * 900), answer='缺据候选'), outcome(page('c', 'Exa 短证据')), query='缺据')]
         text = render(pairs, TextRegistry(max_bytes=10))
         self.assertIn('未建立搜索摘录快照', text)
         self.assertNotIn('text_id', text)
-        self.assertIn('有据候选', text)
+        self.assertNotIn('有据候选', text)
         self.assertNotIn('缺据候选', text)
+        self.assertIn('Linkup 摘录：短证据', text)
+        self.assertIn('Exa 摘录：Exa 短证据', text)
 
     def test_five_questions_keep_both_excerpt_budgets_and_atomic_scoped_snapshot(self):
         pairs = []
@@ -240,20 +255,24 @@ class DualEvidenceTests(TestCase):
                 right.append((url, title, f'乙{i}{j}' + '乙' * 850 + f'乙尾{i}{j}'))
             pairs.append(merge(outcome(*left, answer=f'答{i}' + '答' * 4500), outcome(*right), 4,
                                query=f'题{i}' + '问' * 400, cross_check=True))
-        store = TextRegistry()
-        text = render(pairs, store)
-        self.assertLessEqual(len(text), PREVIEW_CHARS)
-        token = re.search(r'text_id="([\w-]+)"', text)[1]
-        self.assertIsNone(store.get('other', token))
-        doc = store.get('owner', token)
-        self.assertFalse(doc.capture_limited)
-        for i, part in enumerate(text.split('\nQ')[1:]):
-            for j in range(2):
-                self.assertIn(f'Linkup 摘录：甲{i}{j}', part)
-                self.assertIn(f'Exa 摘录：乙{i}{j}', part)
-                self.assertIn(f'甲尾{i}{j}', doc.text)
-            self.assertIn(f'答{i}', part)
-            self.assertIn(f'乙尾{i}3', doc.text)
-        self.assertEqual(doc.text.count('入选 4 条'), 5)
-        self.assertEqual(text.count('首屏 2 条'), 5)
-        self.assertEqual(doc.text.count('答案超过留存上限'), 5)
+        for check in (False, True):
+            with self.subTest(cross_check=check):
+                store = TextRegistry()
+                text = render(pairs, store, cross_check=check)
+                self.assertLessEqual(len(text), PREVIEW_CHARS)
+                token = re.search(r'text_id="([\w-]+)"', text)[1]
+                self.assertIsNone(store.get('other', token))
+                doc = store.get('owner', token)
+                self.assertFalse(doc.capture_limited)
+                for i in range(5):
+                    for j in range(2):
+                        self.assertIn(f'Linkup 摘录：甲{i}{j}', text)
+                        self.assertIn(f'Exa 摘录：乙{i}{j}', text)
+                        self.assertIn(f'甲尾{i}{j}', doc.text)
+                    self.assertNotIn(f'答{i}', text)
+                    self.assertIn(f'答{i}', doc.text)
+                    self.assertIn(f'乙尾{i}3', doc.text)
+                self.assertEqual(doc.text.count('入选 4 条'), 5)
+                if check:
+                    self.assertEqual(text.count('首屏 2 条'), 5)
+                self.assertEqual(doc.text.count('答案超过留存上限'), 5)

@@ -37,7 +37,7 @@ from .weather import WeatherError, WeatherService
 
 
 ANYSEARCH_ENDPOINT = "https://api.anysearch.com/mcp"
-CLIENT_HEADER = "neko-web/1.14.1"
+CLIENT_HEADER = "neko-web/1.14.2"
 VERTICAL_DOMAINS = {
     "academic",
     "agriculture",
@@ -500,7 +500,8 @@ class NekoWebPlugin(MaiBotPlugin):
             rows.append(row)
             if answer:
                 answers[query] = answer
-        return render_search_preview(rows, label='Linkup + Exa', registry=self._texts, scope=scope, answers=answers)
+        return render_search_preview(rows, label='Linkup + Exa', registry=self._texts, scope=scope,
+                                     answers=answers, cross_check=cross_check)
 
     async def _manual_results(self, queries, count, filters, *, config, backend, scope, deadline=None, cross_check=False):
         """A single tool call owns the config, pool and (for structured results) preview scope."""
@@ -624,7 +625,7 @@ class NekoWebPlugin(MaiBotPlugin):
                 name="queries",
                 param_type=ToolParamType.ARRAY,
                 items_schema={"type": "string"},
-                description="1–5个问题或关键词；单次搜索也传一个元素的数组",
+                description="1–5个问题或关键词；同一目标优先用一条，单题也传数组",
                 required=True,
             ),
             ToolParameterInfo(
