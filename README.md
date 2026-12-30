@@ -1,6 +1,10 @@
 # Neko Web
 
-当前版本：1.14.2。
+当前版本：1.15.0。
+
+`[web] public_mihomo = true` 让本地网页读取、图片下载与自动化公开页读取独立使用 `http://127.0.0.1:7890`。默认关闭，关闭时沿用 `proxy_mode`。搜索、天气和第三方长文提取继续使用原代理设置。
+
+开启后，目标域名通过本机代理交给 Google Public DNS（HTTPS）查询 A、AAAA，不传页面路径或查询参数。每次重定向重新校验，任一地址非公网或匹配本机地址即拒绝。仅向验证过的 IP 连接，保留原 Host、TLS SNI 和证书检查。DNS 或代理失败时不切换直连。整轮含排队 55 秒，页面读取最多 30 秒，DNS 和建立连接分别最多 10 秒，均受剩余总时间限制。
 
 ### 同一个问题并行查 Linkup 和 Exa
 
@@ -206,7 +210,7 @@ MaiBot 1.3 不会把插件工具直接放进可调用列表。规划器先看到
 
 1.5.0审查修复：AnySearch也使用2MiB流式响应上限、MCP isError识别和安全错误码，提取前URL/DNS公网校验；Firecrawl检查目标statusCode，Exa无效条目不伪装成空结果。工具统一返回success/status/content，局部失败保留证据；不回显供应商原始错误。正文输出预留已请求原文预算，来源和摘录限量，长URL导致少展示来源时明确标partial且不抓不会展示的来源。read优先main/article、去导航/页脚，配图失败保留正文。整轮deadline包含排队；公开读取/原图共享2个并发槽，图片队列在途任务计入容量，热更新/卸载取消在途任务和清理元数据。RPC预算测试、SDK真实导入/执行测试覆盖，而非AST抽取业务方法。第三方远程提取的DNS/重定向安全仍由服务商负责，与本地固定IP下载边界不同。
 
-`public_http.py` 与 `neko-draw` 保持相同副本，独立安装时不互相依赖。修复下载安全逻辑时同步两份，并运行公网下载回归测试。
+`public_http.py` 与 `neko-draw` 独立维护。Mihomo 和加密 DNS 选项仅用于联网插件；共用的公网地址校验规则变更时需核对两仓回归测试。
 
 ```bash
 uv run --no-project --with maibot-plugin-sdk==2.12.0 --with httpx --with aiohttp --with pillow --with tzdata python -m unittest -q

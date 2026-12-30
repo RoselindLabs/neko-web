@@ -1,4 +1,4 @@
-"""Pinned public HTTP downloads. Vendored identically in neko-web and neko-draw.
+"""Pinned public HTTP downloads with optional local Mihomo and encrypted DNS.
 
 Resolve and validate before sending; the HTTP request and proxy CONNECT both use
 the validated IP, while Host, TLS SNI and certificate checks use the original name.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import socket
 from contextlib import asynccontextmanager
 from urllib.parse import urljoin, urlparse
@@ -14,9 +15,83 @@ from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
+MIHOMO = 'http://127.0.0.1:7890'
+DOH_URL = 'https://dns.google/resolve'
+
 
 class PublicFetchError(ValueError):
     pass
+
+
+class PublicTimeout(PublicFetchError):
+    pass
+
+
+def dns_answers(body: bytes, host: str, kind: int) -> list[str]:
+    try:
+        obj = json.loads(body)
+        question, = obj['Question']
+        if (obj['Status'] != 0 or obj.get('TC') or question['type'] != kind
+                or question['name'].rstrip('.').lower() != host.lower()):
+            raise ValueError
+        answers = obj.get('Answer', [])
+        if not isinstance(answers, list):
+            raise ValueError
+        addresses = []
+        for record in answers:
+            if record['type'] == 5:  # CNAME; the terminal address is pinned below.
+                continue
+            if record['type'] != kind or not isinstance(record['data'], str):
+                raise ValueError
+            ip = ipaddress.ip_address(record['data'])
+            if ip.version != (4 if kind == 1 else 6) or '%' in record['data']:
+                raise ValueError
+            addresses.append(str(ip))
+        return addresses
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise PublicFetchError('可信 DNS 解析失败或响应无效') from exc
+
+
+async def doh_query(session, host: str, kind: int) -> list[str]:
+    import aiohttp
+    try:
+        async with session.request('GET', DOH_URL, params={'name': host, 'type': str(kind)},
+                                   headers={'Accept': 'application/dns-json'}, proxy=MIHOMO,
+                                   ssl=True, allow_redirects=False) as response:
+            if response.status != 200:
+                raise PublicFetchError(f'可信 DNS 返回 HTTP {response.status}')
+            body = bytearray()
+            async for part in response.content.iter_chunked(8192):
+                if len(body) + len(part) > 65536:
+                    raise PublicFetchError('可信 DNS 响应过大')
+                body.extend(part)
+            return dns_answers(bytes(body), host, kind)
+    except TimeoutError as exc:
+        raise PublicTimeout('可信 DNS 查询超时') from exc
+    except aiohttp.ClientProxyConnectionError as exc:
+        raise PublicFetchError('可信 DNS 无法连接本机 Mihomo') from exc
+    except aiohttp.ClientError as exc:
+        raise PublicFetchError('可信 DNS 请求失败') from exc
+
+
+async def resolve_addresses(client, host, resolver):
+    try:
+        async with asyncio.timeout(10):
+            if isinstance(client, PublicClient) and client.mihomo:
+                # Await both families and check every address before connecting.
+                results = await asyncio.gather(*(doh_query(client.session, host, kind) for kind in (1, 28)),
+                                               return_exceptions=True)
+                addresses = []
+                for family in results:
+                    if isinstance(family, BaseException):
+                        raise family
+                    addresses.extend(family)
+                return addresses
+            return await asyncio.to_thread(resolver or default_resolver, host)
+    except TimeoutError as exc:
+        raise PublicTimeout('DNS 解析超时') from exc
+    except OSError as exc:
+        raise PublicFetchError('DNS 解析失败') from exc
 
 
 def canonical_ip(raw: str) -> str:
@@ -96,12 +171,9 @@ async def download_public(client, url: str, *, resolver=None, blocked_ips=None,
         try:
             addresses = [str(ipaddress.ip_address(host))]
         except ValueError:
-            try:
-                addresses = await asyncio.wait_for(asyncio.to_thread(resolver or default_resolver, host), 10)
-            except (OSError, asyncio.TimeoutError) as exc:
-                raise PublicFetchError("无法解析域名") from exc
+            addresses = await resolve_addresses(client, host, resolver)
         if not addresses:
-            raise PublicFetchError("无法解析域名")
+            raise PublicFetchError("DNS 未返回可用地址")
         for address in addresses:
             if not is_public_ip(address) or canonical_ip(address) in blocked:
                 raise PublicFetchError("不能获取内网或本机地址")
@@ -139,14 +211,18 @@ async def download_public(client, url: str, *, resolver=None, blocked_ips=None,
 
 class PublicClient:
     """Small streaming adapter; no implicit redirects or environment routing."""
-    def __init__(self, *, timeout=60, proxy=None, trust_env=False, headers=None):
+    def __init__(self, *, timeout=60, proxy=None, trust_env=False, headers=None, mihomo=False):
+        self.mihomo = mihomo
+        if mihomo:
+            proxy, trust_env = MIHOMO, False
         self.timeout, self.proxy, self.trust_env, self.headers = timeout, proxy, trust_env, headers
         self.session = None
 
     async def __aenter__(self):
         import aiohttp
         self.session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=self.timeout), headers=self.headers,
+            timeout=aiohttp.ClientTimeout(total=self.timeout, connect=min(10, self.timeout)), headers=self.headers,
+            cookie_jar=aiohttp.DummyCookieJar(),
             connector=aiohttp.TCPConnector(force_close=True), trust_env=False,
         )
         return self
@@ -174,5 +250,17 @@ class PublicClient:
                     def aiter_bytes(self):
                         return response.content.iter_chunked(64 * 1024)
                 yield StreamResponse()
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise PublicFetchError("下载失败或超时") from exc
+        except aiohttp.ConnectionTimeoutError as exc:
+            raise PublicTimeout('建立连接超时') from exc
+        except TimeoutError as exc:
+            raise PublicTimeout('读取响应超时') from exc
+        except aiohttp.ClientProxyConnectionError as exc:
+            raise PublicFetchError('无法连接代理') from exc
+        except aiohttp.ClientHttpProxyError as exc:
+            raise PublicFetchError(f'代理建立隧道失败（HTTP {exc.status}）') from exc
+        except aiohttp.ClientSSLError as exc:
+            raise PublicFetchError('TLS 握手或证书校验失败') from exc
+        except aiohttp.ClientConnectionError as exc:
+            raise PublicFetchError('网络连接失败或中断') from exc
+        except aiohttp.ClientError as exc:
+            raise PublicFetchError('读取响应失败') from exc

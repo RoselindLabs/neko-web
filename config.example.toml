@@ -25,6 +25,9 @@ default_max_results = 5
 # 代理模式：none（不使用代理）、system（使用系统代理）、custom（使用下方代理地址）
 proxy_mode = "none"
 
+# 仅本地网页与图片下载：通过 127.0.0.1:7890 使用 Google 加密 DNS 并连接校验后的 IP
+public_mihomo = false
+
 # 自定义代理地址，仅在 proxy_mode = "custom" 时生效
 proxy_url = ""
 

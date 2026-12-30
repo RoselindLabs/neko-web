@@ -21,6 +21,22 @@ class UnifiedToolsTests(IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.p.on_unload()
 
+    async def test_public_routing_and_timeout_stages(self):
+        config = self.p.config.web
+        self.assertFalse(config.public_mihomo)
+        config.proxy_mode = 'system'
+        config.public_mihomo = True
+        self.assertEqual(self.p._public_options(config), {'mihomo': True})
+        self.assertEqual(self.p._build_client_options(config), {'trust_env': True})
+        with patch.object(plugin, 'local_addresses', return_value=set()), \
+                patch.object(plugin, 'read_public_page', AsyncMock(side_effect=TimeoutError())):
+            result = await self.p.handle_read_tool(url='https://example.org/', _host_context=host_context())
+            self.assertEqual(result['status'], 'timeout')
+            self.assertIn('网页读取超时', result['content'])
+        with patch.object(self.p._public_slots, 'acquire', AsyncMock(side_effect=TimeoutError())):
+            result = await self.p.handle_read_tool(url='https://example.org/', _host_context=host_context())
+            self.assertIn('等待下载空位', result['content'])
+
     async def test_real_sdk_exports_seven_tools_and_only_new_shapes(self):
         tools = {c['name']: c['metadata'] for c in collect_components(self.p) if c['type'] == 'TOOL'}
         self.assertEqual(set(tools), {'neko_web_search', 'neko_web_domains', 'neko_web_read',

@@ -18,7 +18,7 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 from .images import IMAGE_HEADERS, FetchPolicy, ImageFetchError, image_urls_in_document, local_addresses, make_policy, load_image
 from .page import read_public_page
-from .public_http import PublicClient
+from .public_http import PublicClient, PublicTimeout
 from .preview import PreviewPager
 from .providers import ProviderError, extract_firecrawl_document, extract_jina_document, linkup_filters, post_json, validate_remote_target
 from .texts import MAX_SLICE_CHARS, TextRegistry, capture_document, text_result
@@ -37,7 +37,7 @@ from .weather import WeatherError, WeatherService
 
 
 ANYSEARCH_ENDPOINT = "https://api.anysearch.com/mcp"
-CLIENT_HEADER = "neko-web/1.14.2"
+CLIENT_HEADER = "neko-web/1.15.0"
 VERTICAL_DOMAINS = {
     "academic",
     "agriculture",
@@ -139,6 +139,11 @@ class WebConfig(PluginConfigBase):
                 {"value": "custom", "label": "使用 WebUI 配置的代理"},
             ],
         },
+    )
+    public_mihomo: bool = Field(
+        default=False,
+        description="公开网页和图片通过本机 Mihomo（127.0.0.1:7890）下载，域名经代理交给 Google 加密 DNS 解析。独立于搜索、天气和长文提取。",
+        json_schema_extra={"label": "网页与图片使用 Mihomo 和加密 DNS"},
     )
     proxy_url: str = Field(
         default="",
@@ -254,7 +259,7 @@ class NekoWebPlugin(MaiBotPlugin):
                     async with self._search_slots:
                         return await search_data(config, self._build_client_options(config), arguments['query'])
                 async with self._public_slots:
-                    return await read_data(config, self._build_client_options(config), arguments['url'])
+                        return await read_data(config, self._public_options(config), arguments['url'])
         except ProviderError as exc:
             # Keep the signed background API's existing status vocabulary.
             status = 'quota_or_rate_limit' if exc.code in {'payment_required', 'rate_limited'} else exc.code
@@ -403,6 +408,9 @@ class NekoWebPlugin(MaiBotPlugin):
             return default
         return min(high, max(low, value))
 
+    def _public_options(self, config):
+        return {'mihomo': True} if config.public_mihomo else self._build_client_options(config)
+
     def _fetch_policy(self, client=None) -> FetchPolicy:
         config = self.config.web
         return make_policy(
@@ -420,18 +428,23 @@ class NekoWebPlugin(MaiBotPlugin):
         if config.timeout_seconds <= 0:
             return f"{failure}：超时时间必须大于 0 秒。"
         try:
-            client_options = self._build_client_options(config)
+            client_options = self._public_options(config)
         except AnySearchConfigError:
             return f'{failure}：代理配置无效。'
+        stage = '等待下载空位超时'
         try:
             async with asyncio.timeout(deadline.remaining()):
                 async with self._public_slots:
+                    stage = '本机地址检查超时'
                     blocked = await asyncio.wait_for(asyncio.to_thread(local_addresses), min(10, deadline.remaining()))
+                    stage = '整轮处理超时'
                     async with PublicClient(timeout=config.timeout_seconds, headers=IMAGE_HEADERS, **client_options) as client:
                         client.neko_blocked_ips = blocked
                         return await action(client, deadline)
+        except PublicTimeout as exc:
+            return {'success': False, 'status': 'timeout', 'content': f'{failure}：{exc}。'}
         except TimeoutError:
-            return {'success': False, 'status': 'timeout', 'content': f'{failure}：排队或整轮处理超过期限。'}
+            return {'success': False, 'status': 'timeout', 'content': f'{failure}：{stage}。'}
         except ImageFetchError as exc:
             return {'success': False, 'status': 'public_fetch_error', 'content': f'{failure}：{exc}'}
         except Exception:
@@ -1141,7 +1154,7 @@ class NekoWebPlugin(MaiBotPlugin):
                     config = self.config.web.model_copy(deep=True)
                     blocked = await asyncio.wait_for(asyncio.to_thread(local_addresses), min(10, deadline.remaining(8)))
                     async with PublicClient(timeout=config.timeout_seconds, headers=IMAGE_HEADERS,
-                                            **self._build_client_options(config)) as client:
+                                            **self._public_options(config)) as client:
                         client.neko_blocked_ips = blocked
                         async with asyncio.timeout(min(config.timeout_seconds, deadline.remaining(8))):
                             image = await load_image(client, original.url, self._fetch_policy(client), preview=False)
@@ -1224,9 +1237,12 @@ class NekoWebPlugin(MaiBotPlugin):
 
         async def action(client: httpx.AsyncClient, deadline) -> dict[str, Any]:
             policy = self._fetch_policy(client)
-            async with asyncio.timeout(min(30, deadline.remaining(3))):
-                page = await read_public_page(client, url, policy=policy, text_limit=text_limit, preview_only=True,
-                                              capture_text=True, include_images=include_images)
+            try:
+                async with asyncio.timeout(min(30, deadline.remaining(3))):
+                    page = await read_public_page(client, url, policy=policy, text_limit=text_limit, preview_only=True,
+                                                  capture_text=True, include_images=include_images)
+            except TimeoutError as exc:
+                raise PublicTimeout('网页读取超时') from exc
             if not include_images:
                 if page.image_url:
                     return {'success': True, 'status': 'image_url', 'content':

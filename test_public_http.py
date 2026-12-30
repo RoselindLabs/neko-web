@@ -1,15 +1,78 @@
+import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
 from images import collect_images, validate_url
 from page import read_public_page
-from public_http import PublicClient, download_public, is_public_ip
+from public_http import (DOH_URL, MIHOMO, PublicClient, PublicFetchError, PublicTimeout,
+                         dns_answers, download_public, is_public_ip)
 from test_images import PNG
 
 
 class PublicDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mihomo_pins_after_two_family_lookup_and_rechecks_redirect(self):
+        requests = []
+        class Response:
+            def __init__(self, status, body, headers):
+                self.status, self.body, self.headers, self.content = status, body, headers, self
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def iter_chunked(self, size): yield self.body
+        class Session:
+            def request(self, method, url, **kw):
+                requests.append((url, kw))
+                if url != DOH_URL:
+                    return Response(302, b'', {'location': 'https://other.test/path'})
+                host, kind = kw['params']['name'], int(kw['params']['type'])
+                ip = '1.1.1.1' if kind == 1 else ('::1' if host == 'other.test' else '2606:4700:4700::1111')
+                return Response(200, json.dumps({'Status': 0, 'Question': [{'name': host+'.', 'type': kind}],
+                    'Answer': [{'type': kind, 'data': ip}]}).encode(), {})
+        client = PublicClient(mihomo=True, trust_env=True)
+        client.session = Session()
+        with patch('public_http.default_resolver', side_effect=AssertionError('system DNS')):
+            with self.assertRaisesRegex(PublicFetchError, '内网'):
+                await download_public(client, 'https://page.test/private-path')
+        self.assertEqual([url for url, _ in requests], [DOH_URL, DOH_URL, 'https://1.1.1.1/private-path', DOH_URL, DOH_URL])
+        for url, kw in requests:
+            self.assertEqual(kw['proxy'], MIHOMO)
+            self.assertFalse(kw['allow_redirects'])
+            self.assertTrue(kw['ssl'])
+            if url == DOH_URL:
+                self.assertNotIn('private-path', str(kw))
+            else:
+                self.assertEqual(kw['server_hostname'], 'page.test')
+                self.assertEqual(kw['headers']['Host'], 'page.test')
+
+    def test_dns_rejects_invalid_results(self):
+        data = {'Status': 0, 'Question': [{'name': 'site.test.', 'type': 1}]}
+        self.assertEqual(dns_answers(json.dumps(data).encode(), 'site.test', 1), [])
+        for change in ({'TC': True}, {'Status': 2}, {'Question': [{'name':'wrong.test','type':1}]},
+                       {'Answer': [{'type':1,'data':'::1'}]}, {'Answer': [None]}):
+            with self.assertRaises(PublicFetchError):
+                dns_answers(json.dumps(data | change).encode(), 'site.test', 1)
+
+    async def test_dns_failure_never_retries_direct_or_requests_target(self):
+        client = PublicClient(mihomo=True)
+        with patch('public_http.doh_query', AsyncMock(side_effect=TimeoutError())), \
+                patch('public_http.default_resolver', side_effect=AssertionError('system DNS')):
+            with self.assertRaisesRegex(PublicTimeout, 'DNS'):
+                await download_public(client, 'https://cdn.test/a')
+        with patch('public_http.doh_query', AsyncMock(return_value=['1.1.1.1'])):
+            with self.assertRaisesRegex(PublicFetchError, '本机'):
+                await download_public(client, 'https://cdn.test/a', blocked_ips={'1.1.1.1'})
+
+    async def test_connection_and_response_timeouts_are_distinct(self):
+        import aiohttp
+        from unittest.mock import Mock
+        client = PublicClient(mihomo=True)
+        for error, label in [(aiohttp.ConnectionTimeoutError(), '建立连接'), (TimeoutError(), '读取响应')]:
+            client.session = Mock()
+            client.session.request.side_effect = error
+            with self.assertRaisesRegex(PublicTimeout, label):
+                await download_public(client, 'https://1.1.1.1/test')
+
     async def test_dns_is_pinned_before_request_and_hostname_is_preserved(self):
         seen = []
         def handler(request):
