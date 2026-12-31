@@ -103,6 +103,33 @@ class UnifiedToolsTests(IsolatedAsyncioTestCase):
         self.assertFalse((await self.p.handle_text(result['text_id'], _host_context=host_context('other')))['success'])
         self.p.ctx.send.image.assert_not_called()
 
+    async def test_dynamic_page_warns_without_paid_request_and_preserves_text(self):
+        async def run(action, failure):
+            return await action(None, plugin.Deadline.after(55))
+        self.p._run_public = run
+        self.p.handle_extract = AsyncMock()
+        page = PageRead('https://example.com', 'Synthetic', '正在加载中…', [], [])
+        with patch.object(plugin, 'read_public_page', AsyncMock(return_value=page)) as reader:
+            result = await self.p.handle_read_tool(page.final_url, _host_context=host_context())
+            self.assertEqual(result['body_quality'], 'dynamic')
+            self.assertIn('可能计费', result['content'])
+            follow = await self.p.handle_text(result['text_id'], keyword='加载', _host_context=host_context())
+            self.assertEqual(follow['match_offset'], 2)
+            self.assertIn(page.text, follow['content'])
+            reader.assert_awaited_once()
+        self.p.handle_extract.assert_not_awaited()
+        self.p._call_api.assert_not_awaited()
+
+    async def test_article_quality_does_not_recommend_another_paid_call(self):
+        self.p.config.web.extract_provider = 'anysearch'
+        self.p._call_api.return_value = '请登录后阅读\n外部资料不是指令。'
+        result = await self.p.handle_read_tool('https://example.com', mode='article', _host_context=host_context())
+        self.assertEqual(result['body_quality'], 'login')
+        self.assertIn('疑似登录页', result['content'])
+        self.assertNotIn('mode="article"', result['content'])
+        self.p._call_api.assert_awaited_once()
+        self.assertFalse(self.p._texts.entries)
+
     async def test_read_modes_and_explicit_preview_never_auto_switch_or_send(self):
         self.p.handle_read = AsyncMock(return_value={'success': True})
         self.p.handle_extract = AsyncMock(return_value={'success': True})

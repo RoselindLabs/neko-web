@@ -154,12 +154,15 @@ class RoutingTests(IsolatedAsyncioTestCase):
 
     async def test_jina_failure_not_success_or_fallback_or_cache(self):
         self.p.config.web.extract_provider = 'jina'
-        for exc, code in [(plugin.ProviderError('HTTP 429'), 'quota_or_rate_limit'), (TimeoutError(), 'timeout')]:
+        for exc, code in [(plugin.ProviderError('HTTP 429'), 'quota_or_rate_limit'), (TimeoutError(), 'timeout'),
+                          (plugin.ProviderError('没有提取到正文'), 'no_content')]:
             with patch.object(plugin, 'extract_jina_document', AsyncMock(side_effect=exc)), \
                     patch.object(plugin, 'extract_firecrawl_document', AsyncMock()) as fire:
                 result = await self.p.handle_extract(self.doc.url, _host_context=host_context('a'))
                 self.assertFalse(result['success'])
                 self.assertEqual(result['status'], code)
+                if code == 'no_content':
+                    self.assertEqual(result['body_quality'], 'empty')
                 self.assertFalse(self.p._texts.entries)
                 fire.assert_not_called()
 

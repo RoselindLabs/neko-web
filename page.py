@@ -200,7 +200,7 @@ async def read_public_page(
     if mime:
         if not include_images:
             return PageRead(final, '', '', [], [], image_url=True)
-        return PageRead(final, "", "", [await decode_image(data, final)], [])
+        return PageRead(final, "", "", [await decode_image(data, final)], [], image_url=True)
     title, text = page_text(data, content_type, MAX_CAPTURE_CHARS + 1 if capture_text else text_limit)
     captured = text[:MAX_CAPTURE_CHARS] if capture_text else ''
     capture_limited = capture_text and len(text) > MAX_CAPTURE_CHARS

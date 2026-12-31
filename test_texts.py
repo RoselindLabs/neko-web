@@ -15,6 +15,57 @@ class RegistryTests(TestCase):
     def doc(self, text='中文😀abc' * 1000):
         return capture_document('https://example.com/a', 'title', text, 'local')
 
+    def test_body_quality_preserves_success_and_status(self):
+        for body, quality in [
+            ('', 'empty'),
+            (' \t\n　', 'empty'),
+            ('加载中…', 'dynamic'),
+            ('Please enable JavaScript to continue', 'dynamic'),
+            ('请登录后查看全文', 'login'),
+            ('请完成安全验证', 'verification'),
+            ('Verify you are human', 'verification'),
+            ('字 \n' * 199, 'short'),
+            ('字' * 200, 'normal'),
+        ]:
+            with self.subTest(body=body[:40], quality=quality):
+                result = text_result(self.doc(body), '')
+                self.assertTrue(result['success'])
+                self.assertEqual(result['status'], 'ok')
+                self.assertEqual(result['body_quality'], quality)
+
+    def test_articles_mentioning_login_and_verification_remain_readable(self):
+        brief = '本次更新修复了登录后反复弹出安全验证窗口的问题。'
+        article = '旧版页面会显示“请登录后查看全文”和“请完成安全验证”。' + '新版允许访客直接阅读公开文章。' * 20
+        for body, quality in [(brief, 'short'), (article, 'normal')]:
+            with self.subTest(quality=quality):
+                result = text_result(self.doc(body), 'id')
+                self.assertEqual(result['body_quality'], quality)
+                self.assertTrue(result['success'])
+                self.assertEqual(result['status'], 'ok')
+                self.assertIn(body, result['content'])
+
+    def test_keyword_followup_uses_whole_document_quality(self):
+        doc = self.doc('正文' * 150 + '请登录后查看全文')
+        for keyword, status in [('登录', 'ok'), ('缺失', 'not_found')]:
+            with self.subTest(keyword=keyword):
+                result = text_result(doc, 'id', offset=300, keyword=keyword, limit=100)
+                self.assertTrue(result['success'])
+                self.assertEqual(result['status'], status)
+                self.assertEqual(result['body_quality'], 'normal')
+
+    def test_search_snapshot_omits_body_quality(self):
+        doc = capture_document('', '搜索摘录', '请登录后查看全文', SEARCH_SNAPSHOT)
+        for keyword in ['', '登录', '缺失']:
+            with self.subTest(keyword=keyword):
+                self.assertNotIn('body_quality', text_result(doc, 'id', keyword=keyword))
+
+    def test_challenge_with_footer_is_not_an_article(self):
+        doc = capture_document('', 'Just a moment...', 'Verify you are human. ' + 'Help ' * 80, 'jina')
+        result = text_result(doc, 'id')
+        self.assertEqual(result['body_quality'], 'verification')
+        self.assertIn('疑似验证页', result['content'])
+        self.assertNotIn('mode="article"', result['content'])
+
     def test_exact_unicode_slices_reassemble_without_fetch(self):
         doc = self.doc()
         registry = TextRegistry()

@@ -52,6 +52,18 @@ class PreviewTests(IsolatedAsyncioTestCase):
             result = await self.plugin.handle_read('https://example.com/article', _host_context=host_context('test'))
         self.assertIn('Body', result['content'])
         self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['body_quality'], 'short')
+
+    async def test_empty_page_and_direct_image_with_preview_are_distinct(self):
+        from neko_web_test.page import PageRead
+        self.plugin._pager.batch = AsyncMock(return_value=([self.image], [], '', 0, False))
+        for direct in (False, True):
+            page = PageRead('https://example.com', '', '', [self.image], [], image_url=direct)
+            with patch.object(plugin, 'read_public_page', AsyncMock(return_value=page)):
+                result = await self.plugin.handle_read(page.final_url, _host_context=host_context())
+            self.assertEqual(len(result['content_items']), 1)
+            self.assertEqual(result.get('body_quality'), None if direct else 'empty')
+            self.assertEqual('未取得正文' in result['content'], not direct)
 
     async def test_pagination_hint_only_when_more_candidates(self):
         result = self.plugin._batch_preview_result(([self.image], [], 'next-token', 5, False), 'test')

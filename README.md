@@ -1,6 +1,6 @@
 # Neko Web
 
-当前版本：1.15.0。
+当前版本：1.16.0。
 
 `[web] public_mihomo = true` 让本地网页读取、图片下载与自动化公开页读取独立使用 `http://127.0.0.1:7890`。默认关闭，关闭时沿用 `proxy_mode`。搜索、天气和第三方长文提取继续使用原代理设置。
 
@@ -65,6 +65,7 @@ Firecrawl提取会把目标URL交给第三方。发送前验证URL及DNS为公�
 - `neko_web_search(queries=["一个问题"])` 或最多 5 个问题，先去重，整批最多 20 条、2 个并发请求。`max_results` 是每题检索的数量，不是首屏卡片数。Exa / Jina 普通搜索预览不发额外查询；只有显式要求 `read_pages=1..2` 的单问题才在搜索时取原文。专用数据源也仅支持单问题，普通搜索无需先查 `domains`。
 - `neko_web_read(url, mode="page", include_images=false)`默认只从公开链接读标题/正文，留存供text续读，不创建图片队列、不下载或解码候选图；图片直链会提示用预览工具，不把图片当正文。`include_images=true`才沿用原配图预览流程，不直接发送。
 - `neko_web_read(url, mode="article")`显式走已配置AnySearch/Firecrawl/Jina长文服务，可能计费，不执行本地失败后自动升级/重试或换源。article只取正文，不能同时设include_images=true；返回的配图链接可另用images。
+- 网页读取和正文续读的 `body_quality` 标记空正文 `empty`、疑似动态加载 `dynamic`、登录 `login`、验证 `verification`、短文 `short` 或普通正文 `normal`。判断基于整份已抓取文本和页面提示，短文按去空白后不足 200 字符标记，保留原文和偏移。`success` 表示工具执行结果，`normal` 也不保证全文完整。普通网页为空或疑似动态加载时会提示可选的长文提取，插件不会自动发起。搜索快照和图片直链不做正文判断。
 - `neko_web_images(urls=["https://..."])`首次预览，`neko_web_images(cursor="上次next_cursor")`继续；二选一，不能同时传。原聊天隔离、一次游标、10分钟时效、图片预算与仅预览语义保持。
 
 若当前工具Schema要求`session_id`（如共享Focus），上述调用及`text/send_image`须沿用本次真实目标会话；不能编造身份或填写`_host_context`。缺可信会话时请管理员核查路由。article配图另用`neko_web_images(urls=[图片链接])`，或`neko_web_read(url=原网页链接, mode="page", include_images=true)`；默认read不会预览图片。
